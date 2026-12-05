@@ -1,0 +1,53 @@
+# 机房值班电话 SIP 抢线演练:控制器 + 两部 UDP 样例分机
+# 用法: docker compose up --build  然后打开 http://localhost:8000/docs
+services:
+  controller:
+    build: .
+    image: sip-drill:latest
+    command: uvicorn app.controller:app --host 0.0.0.0 --port 8000
+    environment:
+      SIP_BIND: 0.0.0.0
+      SIP_PORT: "5060"
+      SIP_ADVERTISE: controller:5060
+      EXT_A_SIP: ext-a:5061
+      EXT_B_SIP: ext-b:5062
+      EXT_A_HTTP: http://ext-a:8000
+      EXT_B_HTTP: http://ext-b:8000
+    ports:
+      - "8000:8000"        # 演示入口 /docs
+      - "5060:5060/udp"
+    depends_on:
+      - ext-a
+      - ext-b
+
+  ext-a:
+    build: .
+    image: sip-drill:latest
+    command: uvicorn app.extension:app --host 0.0.0.0 --port 8000
+    environment:
+      EXT_NAME: ext-a
+      EXT_USER: "1001"
+      SIP_BIND: 0.0.0.0
+      SIP_PORT: "5061"
+      SIP_ADVERTISE: ext-a:5061
+      ANSWER_DELAY_MS: "1000"   # 初始接听延迟,运行时可改
+      OK_RETRANSMITS: "1"       # 初始 200 OK 补发份数,运行时可改
+    ports:
+      - "8001:8000"        # 分机 A 自己的 /docs
+      - "5061:5061/udp"
+
+  ext-b:
+    build: .
+    image: sip-drill:latest
+    command: uvicorn app.extension:app --host 0.0.0.0 --port 8000
+    environment:
+      EXT_NAME: ext-b
+      EXT_USER: "1001"
+      SIP_BIND: 0.0.0.0
+      SIP_PORT: "5062"
+      SIP_ADVERTISE: ext-b:5062
+      ANSWER_DELAY_MS: "3000"
+      OK_RETRANSMITS: "1"
+    ports:
+      - "8002:8000"        # 分机 B 自己的 /docs
+      - "5062:5062/udp"
