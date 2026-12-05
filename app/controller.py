@@ -12,6 +12,7 @@ POST /calls 返回接通分机与各分支处理结果(含完整事件时间线)
 from __future__ import annotations
 
 import asyncio
+import copy
 import os
 import time
 import uuid
@@ -20,8 +21,15 @@ from dataclasses import dataclass
 
 import httpx
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
+from .media import (
+    DIR_C2E,
+    DIR_E2C,
+    DIRECTION_LABELS,
+    MediaHub,
+    send_burst,
+)
 from .sip import SipMessage, build_request, parse
 
 SIP_BIND = os.getenv("SIP_BIND", "0.0.0.0")
@@ -29,23 +37,49 @@ SIP_PORT = int(os.getenv("SIP_PORT", "5060"))
 SIP_ADVERTISE = os.getenv("SIP_ADVERTISE", f"127.0.0.1:{SIP_PORT}")
 SIP_DOMAIN = SIP_ADVERTISE.split(":")[0]
 
+# 控制器固定媒体端口:探测时从该端口主动发 c2e 编号组,并在该端口收 e2c 组。
+MEDIA_BIND = os.getenv("MEDIA_BIND", "0.0.0.0")
+MEDIA_PORT = int(os.getenv("MEDIA_PORT", "5004"))
+MEDIA_ADVERTISE = os.getenv("MEDIA_ADVERTISE", f"127.0.0.1:{MEDIA_PORT}")
+
 EXTENSIONS = {
     "ext-a": {
         "sip": os.getenv("EXT_A_SIP", "127.0.0.1:5061"),
         "http": os.getenv("EXT_A_HTTP", "http://127.0.0.1:8001"),
+        "media": os.getenv("EXT_A_MEDIA", "127.0.0.1:5064"),
         "user": os.getenv("EXT_A_USER", "1001"),
     },
     "ext-b": {
         "sip": os.getenv("EXT_B_SIP", "127.0.0.1:5062"),
         "http": os.getenv("EXT_B_HTTP", "http://127.0.0.1:8002"),
+        "media": os.getenv("EXT_B_MEDIA", "127.0.0.1:5065"),
         "user": os.getenv("EXT_B_USER", "1001"),
     },
 }
+
+# 控制器媒体台账(收 e2c;c2e 实发记录在探测流程内生成)。
+MEDIA_HUB = MediaHub(name="controller")
 
 
 def split_hostport(s: str) -> tuple[str, int]:
     host, _, port = s.rpartition(":")
     return host, int(port)
+
+
+def peer_error_desc(exc: Exception) -> str:
+    """把分机媒体面调用异常压缩成值班可见的简短原因(供 unknown 方向说明)。"""
+    if isinstance(exc, httpx.HTTPStatusError):
+        detail = ""
+        try:
+            payload = exc.response.json()
+            detail = payload.get("detail") if isinstance(payload, dict) else str(payload)
+        except Exception:  # noqa: BLE001
+            detail = exc.response.text[:120]
+        suffix = f"({detail})" if detail else ""
+        return f"分机媒体面返回 HTTP {exc.response.status_code} {exc.response.reason_phrase}{suffix}"
+    if isinstance(exc, httpx.RequestError):
+        return f"无法连接分机媒体面 {exc.request.url.host}: {type(exc).__name__}"
+    return f"{type(exc).__name__}: {exc}"
 
 
 def contact_uri_of(header_value: str | None) -> str | None:
@@ -394,6 +428,8 @@ class CallRequest(BaseModel):
 
 
 class ExtConfig(BaseModel):
+    model_config = ConfigDict(extra="allow")  # 媒体旋钮等新字段原样转发给分机
+
     answer_delay_ms: int | None = Field(default=None, ge=0, le=60000, description="接听延迟(毫秒)")
     ok_retransmits: int | None = Field(default=None, ge=0, le=5, description="200 OK 无条件补发份数")
     ok_retransmit_interval_ms: int | None = Field(default=None, ge=10, le=10000, description="补发间隔(毫秒)")
@@ -401,23 +437,32 @@ class ExtConfig(BaseModel):
         default=None, ge=0, le=60000,
         description="竞态窗口:CANCEL 到达时若距计划接听不足该值,分机仍发 200 OK(模拟摘机交叉)",
     )
+    media_loss_c2e_pct: int | None = Field(default=None, ge=0, le=100, description="媒体 c2e 方向丢包百分比(100=全丢)")
+    media_loss_e2c_pct: int | None = Field(default=None, ge=0, le=100, description="媒体 e2c 方向丢包百分比(100=全丢)")
+    media_delay_c2e_ms: int | None = Field(default=None, ge=0, le=10000, description="媒体 c2e 方向延迟(毫秒,复现晚到)")
+    media_delay_e2c_ms: int | None = Field(default=None, ge=0, le=10000, description="媒体 e2c 方向发送延迟(毫秒,复现晚到)")
+    media_probe_enabled: bool | None = Field(default=None, description="分机媒体探测开关;false 时该方向记录取不到→未知")
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     loop = asyncio.get_running_loop()
     await loop.create_datagram_endpoint(lambda: SIP, local_addr=(SIP_BIND, SIP_PORT))
+    await loop.create_datagram_endpoint(lambda: MEDIA_HUB, local_addr=(MEDIA_BIND, MEDIA_PORT))
     yield
 
 
 app = FastAPI(
     title="机房值班电话 SIP 抢线演练控制器",
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
     description=(
-        "同时/错开呼叫两部 UDP 样例分机,只保留一路通话。"
-        "演示路径:POST /extensions/{name}/config 调整接听延迟 → POST /calls 发起呼叫 → "
-        "查看返回的接通分机与各分支处理结果。"
+        "同时/错开呼叫两部 UDP 样例分机,只保留一路通话;接通后可按呼叫编号发起 "
+        "UDP 媒体路径探测(POST /calls/{call_id}/media-probe):控制器与接通分机各从固定媒体端口 "
+        "主动发一组编号包,按方向列出实发包与各自时限内收到的包(重复只计一次);"
+        "单向全丢不影响另一向实测;记录取不到的方向标 unknown;轮次号全局唯一,跨轮晚到隔离。"
+        "演示路径:POST /reset → POST /extensions/{name}/config(含媒体丢包/延迟旋钮)→ "
+        "POST /calls 接通 → POST /calls/{call_id}/media-probe。"
     ),
 )
 
@@ -428,6 +473,7 @@ def info() -> dict:
         "service": "duty-phone SIP forking drill controller",
         "docs": "/docs",
         "sip": f"udp:{SIP_ADVERTISE}",
+        "media": f"udp:{MEDIA_ADVERTISE}",
         "extensions": EXTENSIONS,
     }
 
@@ -458,12 +504,14 @@ async def set_extension_config(name: str, cfg: ExtConfig):
 
 @app.post("/reset")
 async def reset_all() -> dict:
-    """清空控制器呼叫记录,并复位两部分机。"""
+    """清空控制器呼叫/探测记录,复位媒体台账,并复位两部分机。"""
     if CALL_LOCK.locked():
         raise HTTPException(409, "呼叫进行中,稍后再复位")
     CALLS.clear()
     CALLS_BY_SIP_ID.clear()
     ORPHANS.clear()
+    PROBES.clear()
+    MEDIA_HUB.reset()
     results = {}
     for name in EXTENSIONS:
         try:
@@ -522,3 +570,443 @@ def get_call(call_id: str) -> dict:
     if call is None:
         raise HTTPException(404, f"未知呼叫 {call_id}")
     return call.to_result()
+
+
+# ---------------- UDP 媒体路径探测(按呼叫编号) ----------------
+
+
+class MediaProbeRequest(BaseModel):
+    packets: int = Field(12, ge=1, le=100, description="每个方向主动发送的编号测试包数量(双向同数)")
+    interval_ms: int = Field(20, ge=1, le=1000, description="同一组内相邻包发送间隔(毫秒)")
+    window_ms: int = Field(1000, ge=50, le=10000, description="每个方向各自的接收时限(毫秒),超时即冻结该向结果")
+    settle_ms: int = Field(300, ge=0, le=5000, description="时限结束后额外等待(毫秒),确保分机台账定稿再取回")
+    note: str = Field("", description="备注,原样写入探测结果")
+
+
+class MediaProbeCreate(MediaProbeRequest):
+    call_id: str = Field(..., description="呼叫编号,如 call-001(POST /calls 的返回)")
+
+
+PROBES: dict[str, dict] = {}
+MP_COUNTER = {"n": 0}
+
+
+def _measured_block(
+    code: str,
+    peer: str,
+    sent_entries: list[dict],
+    rx_snap: dict,
+    *,
+    sent_source: str,
+    rx_source: str,
+    window_ms: int,
+) -> dict:
+    """组装一个"收发记录均取到"的方向结果(即使该向全丢也照常出实测)。"""
+    n = len(sent_entries)
+    seqs = [int(e["seq"]) for e in sent_entries]
+    k = int(rx_snap["received_unique_count"])
+    recv_seqs = [int(s) for s in rx_snap["received_seqs"]]
+    dup = int(rx_snap["duplicate_count"])
+    missing = [int(s) for s in rx_snap["missing_seqs"]]
+    lost = max(n - k, 0)
+    ratio = round(lost / n, 4) if n else 0.0
+    if k == 0:
+        verdict = "all_lost"
+    elif k >= n:
+        verdict = "delivered"
+    else:
+        verdict = "partial_loss"
+    label = DIRECTION_LABELS[code]
+    if verdict == "all_lost":
+        summary = (
+            f"{label}(对端 {peer}):固定媒体端口主动实发 {n} 个编号包;"
+            f"在各自时限 {window_ms}ms 内收到 0 个包 → 该方向全部丢包;"
+            f"实发与接收记录均完整,本向实测结果成立(不影响另一向出结果)"
+        )
+    elif verdict == "partial_loss":
+        summary = (
+            f"{label}(对端 {peer}):实发 {n} 包,时限内收到 {k} 个不同编号包"
+            f"(重复 {dup} 次只计一次),缺失 {lost} 个 seq={missing};"
+            f"丢包率 {ratio:.0%}"
+        )
+    else:
+        summary = (
+            f"{label}(对端 {peer}):实发 {n} 包,时限 {window_ms}ms 内收到 {k} 个不同编号包"
+            f"(重复 {dup} 次只计一次),无丢失"
+        )
+    return {
+        "code": code,
+        "label": label,
+        "peer": peer,
+        "status": "measured",  # measured=收发记录齐全(含全丢);unknown=记录取不到
+        "verdict": verdict,  # delivered | partial_loss | all_lost
+        "sent": {
+            "available": True,
+            "count": n,
+            "seqs": seqs,
+            "packets": sent_entries,
+            "source": sent_source,
+        },
+        "received": {
+            "available": True,
+            "unique_count": k,
+            "seqs": recv_seqs,
+            "duplicate_count": dup,
+            "missing_seqs": missing,
+            "window_ms": window_ms,
+            "source": rx_source,
+        },
+        "loss": {"lost_count": lost, "loss_ratio": ratio, "missing_seqs": missing},
+        "summary": summary,
+        "unknown_reason": None,
+    }
+
+
+def _unknown_block(
+    code: str,
+    peer: str,
+    missing_records: list[str],
+    reason: str,
+    partial: dict | None = None,
+) -> dict:
+    """收发记录任一取不到:该方向整体标未知(保留已拿到的碎片备查)。"""
+    return {
+        "code": code,
+        "label": DIRECTION_LABELS[code],
+        "peer": peer,
+        "status": "unknown",
+        "verdict": None,
+        "sent": None,
+        "received": None,
+        "loss": None,
+        "missing_records": missing_records,
+        "partial": partial,
+        "summary": (
+            f"{DIRECTION_LABELS[code]}(对端 {peer}):{'、'.join(missing_records)}取不到,"
+            f"按规则将该方向标为未知。原因:{reason}"
+        ),
+        "unknown_reason": reason,
+    }
+
+
+async def execute_media_probe(call: Call, req: MediaProbeRequest) -> dict:
+    """一轮媒体探测的完整编排:协调分机 → 双向各发一组 → 时限收集 → 取回台账 → 组装。"""
+    t0 = time.monotonic()
+    events: list[dict] = []
+
+    def log(event: str) -> None:
+        events.append({"t_ms": int((time.monotonic() - t0) * 1000), "event": event})
+
+    MP_COUNTER["n"] += 1
+    # round_id 全局唯一且进每个媒体包:轮次隔离的根本保证。
+    round_id = f"mp{call.number:03d}-{MP_COUNTER['n']:04d}-{uuid.uuid4().hex[:8]}"
+    ext_name = call.winner or ""
+    ext = EXTENSIONS[ext_name]
+    peer_media = ext["media"]
+    try:
+        c2e_addr = split_hostport(peer_media)
+    except ValueError:
+        c2e_addr = None
+
+    params = {
+        "packets": req.packets,
+        "interval_ms": req.interval_ms,
+        "window_ms": req.window_ms,
+        "settle_ms": req.settle_ms,
+    }
+    log(
+        f"轮次 {round_id} 开始:按呼叫 {call.id} 对接通分机 {ext_name}({peer_media})"
+        f"双向各发 {req.packets} 个编号包,接收时限 {req.window_ms}ms"
+    )
+
+    # 1) 控制器侧 e2c 接收台账先武装(含时限自动冻结)。
+    MEDIA_HUB.arm(round_id, DIR_E2C, req.window_ms, req.packets)
+
+    # 2) HTTP 协调分机:武装其 c2e 接收,并由分机从固定媒体端口主动发 e2c 组。
+    ext_rec: dict | None = None
+    start_error: str | None = None
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.post(
+                f"{ext['http']}/media/probe",
+                json={
+                    "round_id": round_id,
+                    "packets": req.packets,
+                    "interval_ms": req.interval_ms,
+                    "window_ms": req.window_ms,
+                    "controller_media": MEDIA_ADVERTISE,
+                },
+            )
+        resp.raise_for_status()
+        ext_start = resp.json()
+        log(f"分机 {ext_name} 接受本轮探测(其固定媒体端口 {ext_start.get('media_port')},e2c 组已发出)")
+    except Exception as exc:  # noqa: BLE001 - 记录取不到走 unknown 分支
+        start_error = peer_error_desc(exc)
+        log(f"分机 {ext_name} 媒体探测启动失败,其侧收发记录将取不到 → 相关方向标未知:{start_error}")
+
+    # 3) 控制器从自己的固定媒体端口主动发 c2e 组。
+    c2e_entries: list[dict] = []
+    c2e_task: asyncio.Task | None = None
+    burst_error: str | None = None
+    if MEDIA_HUB.transport is None or c2e_addr is None:
+        burst_error = f"控制器媒体 UDP 端点未就绪或分机媒体地址非法({peer_media})"
+        log(burst_error)
+    else:
+        c2e_task = asyncio.create_task(
+            send_burst(
+                transport=MEDIA_HUB.transport,
+                addr=c2e_addr,
+                round_id=round_id,
+                direction=DIR_C2E,
+                packets=req.packets,
+                interval_ms=req.interval_ms,
+                recorder=c2e_entries,
+                hub=MEDIA_HUB,
+            )
+        )
+        log(
+            f"控制器从固定媒体端口 udp:{MEDIA_ADVERTISE} → {peer_media} 发出 c2e 编号组"
+            f"({req.packets} 包,间隔 {req.interval_ms}ms)"
+        )
+
+    # 4) 等待各自接收时限,并等本地发送组收尾。
+    await asyncio.sleep(req.window_ms / 1000)
+    if c2e_task is not None:
+        try:
+            await asyncio.wait_for(
+                c2e_task,
+                timeout=max(2.0, req.packets * req.interval_ms / 1000 + 2.0),
+            )
+        except (asyncio.TimeoutError, TimeoutError):
+            burst_error = "c2e 发送组在等待上限内未完成"
+        except Exception as exc:  # noqa: BLE001
+            burst_error = f"c2e 发送组异常: {type(exc).__name__}: {exc}"
+    await asyncio.sleep(req.settle_ms / 1000)
+
+    # 5) 定稿控制器 e2c 接收快照(之后到达的同轮包只进 late 审计)。
+    e2c_rx = MEDIA_HUB.snapshot(round_id, DIR_E2C)
+    if e2c_rx is not None:
+        log(
+            f"控制器 e2c 时限到并冻结:收到 {e2c_rx['received_unique_count']}/"
+            f"{e2c_rx['expected_total']} 个不同编号包,重复 {e2c_rx['duplicate_count']} 次"
+        )
+
+    # 6) 取回分机侧台账(e2c 实发记录 + c2e 时限内接收快照)。
+    fetch_error: str | None = None
+    if start_error is None:
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                resp = await client.get(f"{ext['http']}/media/probes/{round_id}")
+            resp.raise_for_status()
+            ext_rec = resp.json()
+            log("已取回分机侧记录(e2c 实发组 + c2e 时限内接收去重台账)")
+        except Exception as exc:  # noqa: BLE001
+            fetch_error = peer_error_desc(exc)
+            log(f"取回分机侧记录失败 → 相关方向标未知:{fetch_error}")
+
+    duration_ms = int((time.monotonic() - t0) * 1000)
+    remote_receive = ext_rec.get("receive") if ext_rec else None
+    remote_send = ext_rec.get("send") if ext_rec else None
+    remote_send_entries = remote_send.get("packets") if isinstance(remote_send, dict) else None
+
+    # 7a) c2e:实发=控制器本地台账;接收=分机台账。任一取不到 → unknown。
+    c2e_send_ok = bool(c2e_entries) and burst_error is None and MEDIA_HUB.transport is not None
+    c2e_rx_ok = isinstance(remote_receive, dict)
+    if c2e_send_ok and c2e_rx_ok:
+        c2e_block = _measured_block(
+            DIR_C2E,
+            peer_media,
+            c2e_entries,
+            remote_receive,
+            sent_source=f"controller fixed media udp:{MEDIA_ADVERTISE}",
+            rx_source=f"extension {ext_name} media ledger(HTTP)",
+            window_ms=req.window_ms,
+        )
+    else:
+        missing: list[str] = []
+        if not c2e_send_ok:
+            missing.append("控制器 c2e 实发记录")
+        if not c2e_rx_ok:
+            missing.append(f"分机 {ext_name} c2e 时限内接收记录")
+        reason = "; ".join(x for x in (burst_error, start_error, fetch_error) if x) or "记录缺失"
+        partial = {"controller_sent": {"count": len(c2e_entries), "seqs": [e["seq"] for e in c2e_entries]}} if c2e_entries else None
+        c2e_block = _unknown_block(DIR_C2E, peer_media, missing, reason, partial=partial)
+
+    # 7b) e2c:实发=分机台账;接收=控制器本地台账。任一取不到 → unknown。
+    e2c_send_ok = isinstance(remote_send_entries, list) and len(remote_send_entries) > 0
+    e2c_rx_ok = e2c_rx is not None
+    if e2c_send_ok and e2c_rx_ok:
+        e2c_block = _measured_block(
+            DIR_E2C,
+            f"{ext_name} fixed media udp:{peer_media}",
+            remote_send_entries,
+            e2c_rx,
+            sent_source=f"extension {ext_name} fixed media port(HTTP ledger)",
+            rx_source=f"controller fixed media udp:{MEDIA_ADVERTISE}",
+            window_ms=req.window_ms,
+        )
+    else:
+        missing = []
+        if not e2c_send_ok:
+            missing.append(f"分机 {ext_name} e2c 实发记录")
+        if not e2c_rx_ok:
+            missing.append("控制器 e2c 时限内接收台账")
+        reason = "; ".join(x for x in (start_error, fetch_error) if x) or "记录缺失"
+        partial = (
+            {
+                "controller_received": {
+                    "unique_count": e2c_rx["received_unique_count"],
+                    "seqs": e2c_rx["received_seqs"],
+                }
+            }
+            if e2c_rx is not None
+            else None
+        )
+        e2c_block = _unknown_block(
+            DIR_E2C, f"{ext_name}({peer_media})", missing, reason, partial=partial
+        )
+
+    unknown_dirs = [b["code"] for b in (c2e_block, e2c_block) if b["status"] == "unknown"]
+    all_lost_dirs = [b["code"] for b in (c2e_block, e2c_block) if b.get("verdict") == "all_lost"]
+    if unknown_dirs:
+        conclusion = (
+            f"轮次 {round_id}:{len(unknown_dirs)} 个方向收发记录取不到,已标 unknown"
+            f"({','.join(unknown_dirs)});另一方向仍按实测给出结果。"
+        )
+    elif all_lost_dirs:
+        conclusion = (
+            f"轮次 {round_id}:{','.join(all_lost_dirs)} 方向在各自时限内全部丢包"
+            f"(收发记录完整,实测成立);另一方向仍给出实测结果。"
+        )
+    else:
+        conclusion = f"轮次 {round_id}:两个方向收发记录齐全,编号包在各自时限内均送达(重复包已去重)。"
+
+    result = {
+        "probe_id": round_id,
+        "round_id": round_id,
+        "call_id": call.id,
+        "call_number": call.number,
+        "note": req.note,
+        "winner": ext_name,
+        "extension": ext_name,
+        "controller_media": f"udp:{MEDIA_ADVERTISE}",
+        "extension_media": f"udp:{peer_media}",
+        "params": params,
+        "duration_ms": duration_ms,
+        "directions": {
+            "controller_to_extension": c2e_block,
+            "extension_to_controller": e2c_block,
+        },
+        # 晚到审计:结果快照冻结后到达的旧轮包只在这里可见,不进 directions 的 received。
+        "late_audit": MEDIA_HUB.late_audit(round_id),
+        "extension_late_audit": (ext_rec or {}).get("late_audit"),
+        "conclusion": conclusion,
+        "events": events,
+    }
+    PROBES[round_id] = result
+    log(f"探测完成,耗时 {duration_ms}ms;结论:{conclusion}")
+    return result
+
+
+@app.post(
+    "/calls/{call_id}/media-probe",
+    tags=["媒体路径探测"],
+    summary="按呼叫编号发起 UDP 媒体路径探测(值班员在 /docs 的主入口)",
+)
+async def probe_call_media(call_id: str, req: MediaProbeRequest) -> dict:
+    """电话接通后,按呼叫编号检查**接通分机(winner)**的双向 UDP 媒体路径。"""
+    call = CALLS.get(call_id)
+    if call is None:
+        raise HTTPException(404, f"未知呼叫 {call_id};请先 POST /calls 接通,或用 GET /calls 查呼叫编号")
+    if call.winner is None:
+        raise HTTPException(409, f"呼叫 {call_id} 尚未接通(winner=null);媒体探测须在电话接通后按呼叫编号发起")
+    return await execute_media_probe(call, req)
+
+
+@app.post(
+    "/media-probes",
+    tags=["媒体路径探测"],
+    summary="按呼叫编号发起 UDP 媒体路径探测(请求体带 call_id 的等价入口)",
+)
+async def create_media_probe(body: MediaProbeCreate) -> dict:
+    call = CALLS.get(body.call_id)
+    if call is None:
+        raise HTTPException(404, f"未知呼叫 {body.call_id};请先 POST /calls 接通,或用 GET /calls 查呼叫编号")
+    if call.winner is None:
+        raise HTTPException(409, f"呼叫 {body.call_id} 尚未接通(winner=null);媒体探测须在电话接通后发起")
+    req = MediaProbeRequest(**body.model_dump(exclude={"call_id"}))
+    return await execute_media_probe(call, req)
+
+
+@app.get("/media-probes", tags=["媒体路径探测"], summary="列出全部媒体探测轮次摘要")
+def list_media_probes() -> list[dict]:
+    return [
+        {
+            "probe_id": p["probe_id"],
+            "call_id": p["call_id"],
+            "winner": p["winner"],
+            "duration_ms": p["duration_ms"],
+            "directions": {k: v["status"] for k, v in p["directions"].items()},
+            "verdicts": {k: v.get("verdict") for k, v in p["directions"].items()},
+        }
+        for p in PROBES.values()
+    ]
+
+
+@app.get("/media-probes/{probe_id}", tags=["媒体路径探测"], summary="回看某轮探测的完整结果")
+def get_media_probe(probe_id: str) -> dict:
+    p = PROBES.get(probe_id)
+    if p is None:
+        raise HTTPException(404, f"未知探测轮次 {probe_id}")
+    out = copy.deepcopy(p)
+    # 仅刷新晚到审计;directions 内的已出结果快照保持冻结不变。
+    out["late_audit"] = MEDIA_HUB.late_audit(probe_id)
+    return out
+
+
+@app.get(
+    "/calls/{call_id}/media-probes",
+    tags=["媒体路径探测"],
+    summary="列出某呼叫编号下的全部媒体探测轮次",
+)
+def list_call_media_probes(call_id: str) -> dict:
+    call = CALLS.get(call_id)
+    if call is None:
+        raise HTTPException(404, f"未知呼叫 {call_id}")
+    items = [p for p in PROBES.values() if p["call_id"] == call_id]
+    return {
+        "call_id": call_id,
+        "count": len(items),
+        "probes": [
+            {
+                "probe_id": p["probe_id"],
+                "duration_ms": p["duration_ms"],
+                "directions": {k: v["status"] for k, v in p["directions"].items()},
+                "verdicts": {k: v.get("verdict") for k, v in p["directions"].items()},
+            }
+            for p in items
+        ],
+    }
+
+
+@app.get("/media/status", tags=["媒体路径探测"], summary="控制器媒体端点与轮次台账状态(调试用)")
+def media_status() -> dict:
+    return {
+        "media": f"udp:{MEDIA_ADVERTISE}",
+        "bind": f"{MEDIA_BIND}:{MEDIA_PORT}",
+        "bound": MEDIA_HUB.transport is not None,
+        "rounds": [
+            {
+                "round_id": rx.round_id,
+                "direction": rx.direction,
+                "finalized": rx.finalized,
+                "received_unique": len(rx.seen),
+                "duplicates": rx.dup_count,
+                "late": rx.late_count,
+            }
+            for rx in MEDIA_HUB.rx.values()
+        ],
+        "stray_count": len(MEDIA_HUB.stray),
+        "malformed_count": MEDIA_HUB.malformed_count,
+        "recent_events": MEDIA_HUB.events[-50:],
+    }

@@ -1,5 +1,6 @@
-# 机房值班电话 SIP 抢线演练:控制器 + 两部 UDP 样例分机
+# 机房值班电话 SIP 抢线演练 + UDP 媒体路径探测:控制器 + 两部 UDP 样例分机
 # 用法: docker compose up --build  然后打开 http://localhost:8000/docs
+# 媒体探测:先 POST /calls 接通,再 POST /calls/{call_id}/media-probe(也可在 /docs 直接试)
 services:
   controller:
     build: .
@@ -9,13 +10,20 @@ services:
       SIP_BIND: 0.0.0.0
       SIP_PORT: "5060"
       SIP_ADVERTISE: controller:5060
+      # 控制器固定媒体端口(容器内 5004);分机把 e2c 组发到 controller:5004
+      MEDIA_BIND: 0.0.0.0
+      MEDIA_PORT: "5004"
+      MEDIA_ADVERTISE: controller:5004
       EXT_A_SIP: ext-a:5061
       EXT_B_SIP: ext-b:5062
       EXT_A_HTTP: http://ext-a:8000
       EXT_B_HTTP: http://ext-b:8000
+      EXT_A_MEDIA: ext-a:5004
+      EXT_B_MEDIA: ext-b:5004
     ports:
       - "8000:8000"        # 演示入口 /docs
-      - "5060:5060/udp"
+      - "5060:5060/udp"    # 控制器 SIP 信令
+      - "5004:5004/udp"    # 控制器固定媒体端口
     depends_on:
       - ext-a
       - ext-b
@@ -30,11 +38,14 @@ services:
       SIP_BIND: 0.0.0.0
       SIP_PORT: "5061"
       SIP_ADVERTISE: ext-a:5061
+      MEDIA_BIND: 0.0.0.0
+      MEDIA_PORT: "5004"   # 分机 A 固定媒体端口(容器网络内)
       ANSWER_DELAY_MS: "1000"   # 初始接听延迟,运行时可改
       OK_RETRANSMITS: "1"       # 初始 200 OK 补发份数,运行时可改
     ports:
       - "8001:8000"        # 分机 A 自己的 /docs
-      - "5061:5061/udp"
+      - "5061:5061/udp"    # 分机 A SIP
+      - "5064:5004/udp"    # 分机 A 媒体(宿主机 5064 → 容器 5004)
 
   ext-b:
     build: .
@@ -46,8 +57,11 @@ services:
       SIP_BIND: 0.0.0.0
       SIP_PORT: "5062"
       SIP_ADVERTISE: ext-b:5062
+      MEDIA_BIND: 0.0.0.0
+      MEDIA_PORT: "5004"   # 分机 B 固定媒体端口(与 ext-a 各自独立容器网络命名空间)
       ANSWER_DELAY_MS: "3000"
       OK_RETRANSMITS: "1"
     ports:
       - "8002:8000"        # 分机 B 自己的 /docs
-      - "5062:5062/udp"
+      - "5062:5062/udp"    # 分机 B SIP
+      - "5065:5004/udp"    # 分机 B 媒体(宿主机 5065 → 容器 5004)
